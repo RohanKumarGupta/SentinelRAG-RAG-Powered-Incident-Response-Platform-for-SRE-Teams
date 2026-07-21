@@ -1,0 +1,12 @@
+spring:
+  application:
+    name: ingestion-service
+  config:
+    import: optional:configserver:http://localhost:8888
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+
+server:
+  port: 8083

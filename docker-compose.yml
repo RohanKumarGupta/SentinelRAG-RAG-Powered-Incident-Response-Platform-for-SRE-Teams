@@ -1,0 +1,363 @@
+version: '3.8'
+
+services:
+  # ============================================================
+  # INFRASTRUCTURE
+  # ============================================================
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: sentinelrag-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      POSTGRES_MULTIPLE_DATABASES: auth_db,incident_db,ingestion_db,knowledge_db,postmortem_db,analytics_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/create-multiple-dbs.sh:/docker-entrypoint-initdb.d/create-multiple-dbs.sh
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinelrag}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - sentinelrag-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: sentinelrag-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - sentinelrag-net
+
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: sentinelrag-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - sentinelrag-net
+
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: sentinelrag-mailhog
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - sentinelrag-net
+
+  # ============================================================
+  # PLATFORM SERVICES
+  # ============================================================
+
+  discovery-server:
+    build:
+      context: ./backend/discovery-server
+      dockerfile: Dockerfile
+    container_name: sentinelrag-discovery
+    ports:
+      - "8761:8761"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8761/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - sentinelrag-net
+
+  config-server:
+    build:
+      context: ./backend/config-server
+      dockerfile: Dockerfile
+    container_name: sentinelrag-config
+    ports:
+      - "8888:8888"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+    depends_on:
+      discovery-server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8888/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - sentinelrag-net
+
+  api-gateway:
+    build:
+      context: ./backend/api-gateway
+      dockerfile: Dockerfile
+    container_name: sentinelrag-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: ${JWT_SECRET:-your-256-bit-secret-change-in-production-minimum-32-chars-long!!}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173}
+    depends_on:
+      config-server:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  auth-service:
+    build:
+      context: ./backend/auth-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-auth
+    ports:
+      - "8081:8081"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      JWT_SECRET: ${JWT_SECRET:-your-256-bit-secret-change-in-production-minimum-32-chars-long!!}
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  incident-service:
+    build:
+      context: ./backend/incident-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-incident
+    ports:
+      - "8082:8082"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  ingestion-service:
+    build:
+      context: ./backend/ingestion-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-ingestion
+    ports:
+      - "8083:8083"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  embedding-indexer-service:
+    build:
+      context: ./backend/embedding-indexer-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-embedding
+    ports:
+      - "8084:8084"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-sk-placeholder}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com}
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  rag-query-service:
+    build:
+      context: ./backend/rag-query-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-rag
+    ports:
+      - "8085:8085"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-sk-placeholder}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com}
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  postmortem-service:
+    build:
+      context: ./backend/postmortem-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-postmortem
+    ports:
+      - "8086:8086"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-sk-placeholder}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com}
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  analytics-service:
+    build:
+      context: ./backend/analytics-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-analytics
+    ports:
+      - "8087:8087"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelrag_dev_pass}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      config-server:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  notification-service:
+    build:
+      context: ./backend/notification-service
+      dockerfile: Dockerfile
+    container_name: sentinelrag-notification
+    ports:
+      - "8088:8088"
+    environment:
+      EUREKA_SERVER_URL: http://discovery-server:8761/eureka
+      CONFIG_SERVER_URL: http://config-server:8888
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SMTP_HOST: mailhog
+      SMTP_PORT: 1025
+    depends_on:
+      config-server:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - sentinelrag-net
+
+  # ============================================================
+  # FRONTEND
+  # ============================================================
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sentinelrag-frontend
+    ports:
+      - "5173:80"
+    environment:
+      VITE_API_BASE_URL: http://localhost:8080
+      VITE_WS_BASE_URL: ws://localhost:8080
+    depends_on:
+      - api-gateway
+    networks:
+      - sentinelrag-net
+
+volumes:
+  postgres_data:
+
+networks:
+  sentinelrag-net:
+    driver: bridge

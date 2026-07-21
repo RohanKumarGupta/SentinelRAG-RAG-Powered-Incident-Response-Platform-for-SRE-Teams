@@ -1,0 +1,25 @@
+# Node/Vite/React (Frontend)
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Java/Maven (Backend)
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.nar
+.mvn/
+
+# IDE and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Environment variables
+.env
